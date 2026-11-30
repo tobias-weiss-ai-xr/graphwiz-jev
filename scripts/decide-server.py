@@ -3,6 +3,9 @@
 Exposes the graphwiz-jev option-scoring pipeline (see ``llamacpp.py``) as a tiny
 HTTP decision endpoint, so consumers like predictive-agent get calibrated
 choice probabilities from the laptop GPU without touching llama.cpp directly.
+Options are presented to the model in a content-derived shuffled order (see
+``option_order``) to defuse the letter-position prior; all response arrays are
+in the order the caller asked.
 
 Constraints: stdlib only (matches ``llamacpp.py``), one decision per request
 (one forward pass), fitted temperature applied from ``checkpoint/temperature.json``
@@ -16,6 +19,7 @@ Test:
          -d '{"question": "...", "options": [{"id":"low"},{"id":"high"}]}'
 """
 import argparse
+import hashlib
 import json
 import math
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
@@ -36,6 +40,21 @@ def build_prompt(question, options):
     text += "Answer:<turn|>\n"
     text += "<|turn>model\n<|channel>thought\n<channel|>"
     return text
+
+
+def option_order(question, texts):
+    """Content-derived presentation order (indices into `texts`).
+
+    The letter token itself carries prior mass — position A has a measurable
+    advantage — so a FIXED A..E order means the model partly answers "the
+    first listed option" (observed: Red Planet → A. Venus). Shuffling by a
+    hash of (question, index, text) is stable for identical requests yet
+    varies across questions and option sets, spreading the positional prior
+    over options instead of always rewarding option 0.
+    """
+    def key(i):
+        return hashlib.sha256(f"{question}\n{i}\n{texts[i]}".encode()).digest()
+    return sorted(range(len(texts)), key=key)
 
 
 def scaled_probs(log_probs, temperature):
@@ -79,14 +98,22 @@ class Handler(BaseHTTPRequestHandler):
         texts = [o.get("text", str(o)) if isinstance(o, dict) else str(o) for o in options]
         temperature = body.get("temperature", self.server.temperature)
 
+        order = option_order(question, texts)
         try:
-            log_probs = [
+            scrambled = [
                 max(lp, FLOOR)
-                for lp in option_logprobs(build_prompt(question, texts), base_url=self.server.llama_url)
+                for lp in option_logprobs(
+                    build_prompt(question, [texts[i] for i in order]),
+                    base_url=self.server.llama_url,
+                )
             ]
         except Exception as exc:  # llama.cpp unreachable / malformed response
             self._json(502, {"error": f"model backend error: {exc}"})
             return
+        # Undo the shuffle: every returned array is in the ASKED option order.
+        log_probs = [0.0] * len(texts)
+        for pos, idx in enumerate(order):
+            log_probs[idx] = scrambled[pos]
 
         raw = scaled_probs(log_probs, 1.0)
         probs = scaled_probs(log_probs, temperature)
@@ -99,6 +126,7 @@ class Handler(BaseHTTPRequestHandler):
             "log_probs": log_probs[: len(options)],
             "temperature": temperature,
             "calibrated": self.server.calibrated,
+            "presentation_order": order,
         })
 
     def _json(self, code, payload):
