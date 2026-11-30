@@ -52,7 +52,8 @@ def option_order(question, texts):
 
 def rotated(order):
     """Cyclic shift of a presentation order (no option keeps its letter)."""
-    shift = max(1, len(order) // 2 + 1)
+    n = len(order)
+    shift = (len(order) // 2 + 1) % max(n, 1) or 1  # n=2: plain swap
     return order[shift:] + order[:shift]
 
 
@@ -62,6 +63,47 @@ def scaled_probs(log_probs, temperature):
     scaled = [max(lp, FLOOR) / temperature for lp in log_probs]
     z = sum(math.exp(x) for x in scaled)
     return [math.exp(x) / z for x in scaled]
+
+
+def decision_log_probs(question, texts, base_url, order=None):
+    """Bias-corrected per-option log-probs (asked order) + the first
+    presentation order, using the exact serving scoring:
+
+    Two passes (the second cyclically shifted, so no option keeps its
+    letter) plus an additive two-way correction. Measured on the laptop
+    model: raw letter log-probs are ±0.3 nats around A −8, B −11, C −inf
+    REGARDLESS of option content — the letter prior (~3 nats) swamps the
+    answer. Scoring model: obs(option, letter) = option strength + letter
+    bias. The design is balanced (each option under 2 different letters,
+    each letter on 2 different options), so letter effects β are estimable
+    as column-minus-grand means; the corrected strengths get returned.
+    Cost: two forward passes (~0.9 s on the laptop GPU).
+    """
+    if order is None:
+        order = option_order(question, texts)
+    cell = {}
+    for perm in (order, rotated(order)):
+        scrambled = [
+            max(lp, FLOOR)
+            for lp in option_logprobs(
+                build_prompt(question, [texts[i] for i in perm]), base_url=base_url
+            )
+        ]
+        for pos, idx in enumerate(perm):
+            cell[(idx, OPTIONS[pos])] = scrambled[pos]
+    all_vals = list(cell.values())
+    grand = sum(all_vals) / len(all_vals)
+    letters = {}
+    for (idx, letter), v in cell.items():
+        letters.setdefault(letter, []).append(v)
+    beta = {L: sum(vs) / len(vs) - grand for L, vs in letters.items()}
+    probs = []
+    for idx in range(len(texts)):
+        own = [v for (i, _L), v in cell.items() if i == idx]
+        own_letters = [L for (i, L) in cell if i == idx]
+        bias = sum(beta[L] for L in own_letters) / len(own_letters)
+        probs.append(max(sum(own) / len(own) - bias, FLOOR))
+    return probs, order
 
 
 class DecisionServer(ThreadingHTTPServer):
@@ -97,44 +139,14 @@ class Handler(BaseHTTPRequestHandler):
         texts = [o.get("text", str(o)) if isinstance(o, dict) else str(o) for o in options]
         temperature = body.get("temperature", self.server.temperature)
 
-        # Two passes (the second cyclically shifted, so no option keeps its
-        # letter) plus an additive two-way correction. Measured on the laptop
-        # model: raw letter log-probs are ±0.3 nats around A −8, B −11, C −inf
-        # REGARDLESS of option content — the letter prior (~3 nats) swamps the
-        # answer. Scoring model: obs(option, letter) = option strength + letter
-        # bias. Each option appears under 2 different letters, each letter
-        # observes 2 different options, so the letter effects β (column means
-        # minus grand mean) are estimable and subtracted; the corrected
-        # per-option strength is what gets returned as log_probs. Cost: two
-        # forward passes (~0.9 s, inside decisions.timeout_s=10).
         order = option_order(question, texts)
         try:
-            cell = {}
-            for perm in (order, rotated(order)):
-                scrambled = [
-                    max(lp, FLOOR)
-                    for lp in option_logprobs(
-                        build_prompt(question, [texts[i] for i in perm]),
-                        base_url=self.server.llama_url,
-                    )
-                ]
-                for pos, idx in enumerate(perm):
-                    cell[(idx, OPTIONS[pos])] = scrambled[pos]
+            log_probs, _ = decision_log_probs(
+                question, texts, base_url=self.server.llama_url, order=order
+            )
         except Exception as exc:  # llama.cpp unreachable / malformed response
             self._json(502, {"error": f"model backend error: {exc}"})
             return
-        all_vals = list(cell.values())
-        grand = sum(all_vals) / len(all_vals)
-        letters = {}
-        for (idx, letter), v in cell.items():
-            letters.setdefault(letter, []).append(v)
-        beta = {L: sum(vs) / len(vs) - grand for L, vs in letters.items()}
-        log_probs = []
-        for idx in range(len(texts)):
-            own = [v for (i, L), v in cell.items() if i == idx]
-            own_letters = [L for (i, L) in cell.keys() if i == idx]
-            bias = sum(beta[L] for L in own_letters) / len(own_letters)
-            log_probs.append(max(sum(own) / len(own) - bias, FLOOR))
 
         raw = scaled_probs(log_probs, 1.0)
         probs = scaled_probs(log_probs, temperature)
