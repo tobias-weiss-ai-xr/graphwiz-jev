@@ -97,15 +97,19 @@ class Handler(BaseHTTPRequestHandler):
         texts = [o.get("text", str(o)) if isinstance(o, dict) else str(o) for o in options]
         temperature = body.get("temperature", self.server.temperature)
 
-        # Two passes: present the option set twice, the second time cyclically
-        # shifted so every option answers under a DIFFERENT letter. The answer
-        # letter carries a strong position prior (a single shuffled pass still
-        # answered whatever sat on A), and averaging log-probs over two letters
-        # per option cancels most of it. Cost: two forward passes (~0.9 s on
-        # the laptop GPU per decision, well inside decisions.timeout_s=10).
+        # Two passes (the second cyclically shifted, so no option keeps its
+        # letter) plus an additive two-way correction. Measured on the laptop
+        # model: raw letter log-probs are ±0.3 nats around A −8, B −11, C −inf
+        # REGARDLESS of option content — the letter prior (~3 nats) swamps the
+        # answer. Scoring model: obs(option, letter) = option strength + letter
+        # bias. Each option appears under 2 different letters, each letter
+        # observes 2 different options, so the letter effects β (column means
+        # minus grand mean) are estimable and subtracted; the corrected
+        # per-option strength is what gets returned as log_probs. Cost: two
+        # forward passes (~0.9 s, inside decisions.timeout_s=10).
         order = option_order(question, texts)
-        log_probs = [0.0] * len(texts)
         try:
+            cell = {}
             for perm in (order, rotated(order)):
                 scrambled = [
                     max(lp, FLOOR)
@@ -115,10 +119,22 @@ class Handler(BaseHTTPRequestHandler):
                     )
                 ]
                 for pos, idx in enumerate(perm):
-                    log_probs[idx] += scrambled[pos] / 2.0
+                    cell[(idx, OPTIONS[pos])] = scrambled[pos]
         except Exception as exc:  # llama.cpp unreachable / malformed response
             self._json(502, {"error": f"model backend error: {exc}"})
             return
+        all_vals = list(cell.values())
+        grand = sum(all_vals) / len(all_vals)
+        letters = {}
+        for (idx, letter), v in cell.items():
+            letters.setdefault(letter, []).append(v)
+        beta = {L: sum(vs) / len(vs) - grand for L, vs in letters.items()}
+        log_probs = []
+        for idx in range(len(texts)):
+            own = [v for (i, L), v in cell.items() if i == idx]
+            own_letters = [L for (i, L) in cell.keys() if i == idx]
+            bias = sum(beta[L] for L in own_letters) / len(own_letters)
+            log_probs.append(max(sum(own) / len(own) - bias, FLOOR))
 
         raw = scaled_probs(log_probs, 1.0)
         probs = scaled_probs(log_probs, temperature)
