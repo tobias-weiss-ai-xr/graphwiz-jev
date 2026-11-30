@@ -3,9 +3,10 @@
 Exposes the graphwiz-jev option-scoring pipeline (see ``llamacpp.py``) as a tiny
 HTTP decision endpoint, so consumers like predictive-agent get calibrated
 choice probabilities from the laptop GPU without touching llama.cpp directly.
-Options are presented to the model in a content-derived shuffled order (see
-``option_order``) to defuse the letter-position prior; all response arrays are
-in the order the caller asked.
+Options are presented in a content-derived shuffled order (see
+``option_order``) and scored under TWO different letters each (cyclic-shifted
+second pass) to defuse the letter-position prior; all response arrays are in
+the order the caller asked.
 
 Constraints: stdlib only (matches ``llamacpp.py``), one decision per request
 (one forward pass), fitted temperature applied from ``checkpoint/temperature.json``
@@ -43,18 +44,16 @@ def build_prompt(question, options):
 
 
 def option_order(question, texts):
-    """Content-derived presentation order (indices into `texts`).
-
-    The letter token itself carries prior mass — position A has a measurable
-    advantage — so a FIXED A..E order means the model partly answers "the
-    first listed option" (observed: Red Planet → A. Venus). Shuffling by a
-    hash of (question, index, text) is stable for identical requests yet
-    varies across questions and option sets, spreading the positional prior
-    over options instead of always rewarding option 0.
-    """
+    """Content-derived presentation order (indices into `texts`)."""
     def key(i):
         return hashlib.sha256(f"{question}\n{i}\n{texts[i]}".encode()).digest()
     return sorted(range(len(texts)), key=key)
+
+
+def rotated(order):
+    """Cyclic shift of a presentation order (no option keeps its letter)."""
+    shift = max(1, len(order) // 2 + 1)
+    return order[shift:] + order[:shift]
 
 
 def scaled_probs(log_probs, temperature):
@@ -98,22 +97,28 @@ class Handler(BaseHTTPRequestHandler):
         texts = [o.get("text", str(o)) if isinstance(o, dict) else str(o) for o in options]
         temperature = body.get("temperature", self.server.temperature)
 
+        # Two passes: present the option set twice, the second time cyclically
+        # shifted so every option answers under a DIFFERENT letter. The answer
+        # letter carries a strong position prior (a single shuffled pass still
+        # answered whatever sat on A), and averaging log-probs over two letters
+        # per option cancels most of it. Cost: two forward passes (~0.9 s on
+        # the laptop GPU per decision, well inside decisions.timeout_s=10).
         order = option_order(question, texts)
+        log_probs = [0.0] * len(texts)
         try:
-            scrambled = [
-                max(lp, FLOOR)
-                for lp in option_logprobs(
-                    build_prompt(question, [texts[i] for i in order]),
-                    base_url=self.server.llama_url,
-                )
-            ]
+            for perm in (order, rotated(order)):
+                scrambled = [
+                    max(lp, FLOOR)
+                    for lp in option_logprobs(
+                        build_prompt(question, [texts[i] for i in perm]),
+                        base_url=self.server.llama_url,
+                    )
+                ]
+                for pos, idx in enumerate(perm):
+                    log_probs[idx] += scrambled[pos] / 2.0
         except Exception as exc:  # llama.cpp unreachable / malformed response
             self._json(502, {"error": f"model backend error: {exc}"})
             return
-        # Undo the shuffle: every returned array is in the ASKED option order.
-        log_probs = [0.0] * len(texts)
-        for pos, idx in enumerate(order):
-            log_probs[idx] = scrambled[pos]
 
         raw = scaled_probs(log_probs, 1.0)
         probs = scaled_probs(log_probs, temperature)
@@ -127,6 +132,7 @@ class Handler(BaseHTTPRequestHandler):
             "temperature": temperature,
             "calibrated": self.server.calibrated,
             "presentation_order": order,
+            "passes": 2,
         })
 
     def _json(self, code, payload):
